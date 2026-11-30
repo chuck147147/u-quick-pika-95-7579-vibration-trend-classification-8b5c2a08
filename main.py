@@ -29,6 +29,12 @@ def shape(values, b, threshold):
     peak = max(m1, m2, m3)
     if end-b < 0.45*(peak-b) and end-b < 0.12 and peak-b >= threshold:
         return 'spike_recovery'
+    # A tail that keeps climbing through most of the segment is a (possibly
+    # saturating) rise, not a step: a genuine step spends at least half of
+    # the post segment within 0.05 dex of its final level.
+    if (m3-b >= threshold and m3-m1 >= 0.10 and m2 >= m1-0.03 and m3 >= m2-0.03
+            and sum(1 for v in values if v >= m3-0.05) < 0.5*n):
+        return 'sustained_rise'
     if m3-b >= threshold:
         if abs(m3-m2) <= 0.06 or (n >= 4 and abs(
                 median(values[3*n//4:])-median(values[n//2:3*n//4])) <= 0.06):
@@ -44,15 +50,15 @@ def shape(values, b, threshold):
     return 'no_change'
 
 
-def walk_back_rise(ay, ka, level, tol):
-    # Walk the onset back through the climb, but stop at a flat intermediate
-    # plateau (a recurring operating level above the baseline): if the five
-    # readings just behind the candidate are flat and still above the level,
-    # the sustained climb starts at ka, not at the plateau's far edge.
+def walk_back_rise(ay, ka, level, tol, b):
+    # Walk the onset back through the climb. A long flat run (>= 8 readings)
+    # above the level is an intermediate plateau. A low plateau (less than
+    # 0.18 dex over the baseline) is a recurring operating level that merely
+    # mimics a change: stop, the climb starts at ka. A high plateau is a
+    # genuine first stage of the rise: step onto its start and keep walking.
+    # Returns (ka, plateau_seen).
+    plateau_seen = False
     while ka > 0 and ay[ka-1] > level:
-        # Expand a flat run backwards from ka-1: readings within tol of each
-        # other. A long flat run (>= 8 readings) above the level is an
-        # intermediate plateau, not part of the climb.
         j = ka-1
         lo = hi = ay[j]
         while j > 0 and max(hi, ay[j-1])-min(lo, ay[j-1]) <= tol:
@@ -60,9 +66,57 @@ def walk_back_rise(ay, ka, level, tol):
             lo = min(lo, ay[j])
             hi = max(hi, ay[j])
         if ka-j >= 8 and lo > level:
+            plateau_seen = True
+            if lo-b >= 0.18:
+                ka = j
+                continue
             break
         ka -= 1
-    return ka
+    return ka, plateau_seen
+
+
+def spike_scan(active, raw_times, ay, b, threshold):
+    # Dedicated spike detector for when the level-shift scan found nothing:
+    # a run of elevated smoothed readings that returns to near the baseline.
+    n = len(active)
+    best = None
+    i = 0
+    while i < n:
+        if ay[i] <= b+threshold:
+            i += 1
+            continue
+        s = i
+        while i < n and ay[i] > b+threshold:
+            i += 1
+        e = i
+        if e-s < 3 or e >= n:
+            continue
+        peak = max(ay[s:e])
+        recovery = median(ay[e:e+10])
+        if not (recovery-b < 0.12 and recovery-b < 0.45*(peak-b)):
+            continue
+        if s < 6 or active[s-1][0]-active[0][0] < 10:
+            continue
+        if n-s < 7 or active[-1][0]-active[s][0] < 14:
+            continue
+        # Restart transient: short decaying burst right after a long gap.
+        r = active[s][2]
+        seg = ay[s:e]
+        if (e-s <= 6 and r > 0 and active[s][0]-raw_times[r-1] >= 3
+                and seg[-1] <= seg[0]-0.1
+                and sum(v2 < v1 for v1, v2 in zip(seg, seg[1:])) >= (len(seg)-1)/2):
+            continue
+        if best is None or peak-b > best[0]:
+            best = (peak-b, s, peak)
+    if best is None:
+        return 'no_change', None
+    _, s, peak = best
+    level = b+0.5*(peak-b)
+    while s > 0 and ay[s-1] >= level:
+        s -= 1
+    r = active[s][2]
+    onset = raw_times[0] if r == 0 else (raw_times[r-1]+raw_times[r])/2
+    return 'spike_recovery', max(raw_times[0], min(raw_times[-1], onset))
 
 
 def detect(active, raw_times, retry=True):
@@ -110,24 +164,40 @@ def detect(active, raw_times, retry=True):
     shift, k = max(shifts, key=lambda p: p[0])
     absolute_shift = max(shifts, key=lambda p: abs(p[0]))[0]
     if shift < threshold:
-        return 'no_change', None
+        return spike_scan(active, raw_times, ay, b, threshold)
     b = median(ys[:k])
     ka = bisect.bisect_left([p[0] for p in active], w[k][0])
     label = shape(ay[ka:], b, threshold)
+    plateau = False
     if label == 'sustained_rise':
-        level = b+max(0.04, 1.5*sigma)
-        ka = walk_back_rise(ay, ka, level, max(0.04, 1.5*sigma))
+        level = b+max(0.02, 0.8*sigma)
+        ka, plateau = walk_back_rise(ay, ka, level, max(0.04, 1.5*sigma), b)
     else:
-        level = b+0.5*(median(ay[ka:ka+7])-b)
-        while ka > 0 and ay[ka-1] >= level:
+        # Half level from the post level (median, or the first readings when
+        # the split already sits inside the transition). If the split landed
+        # before the transition, advance to the first sustained crossing of
+        # the half level before walking back to it.
+        post_level = max(median(ay[ka:]), median(ay[ka:ka+7]))
+        level = b+0.5*(post_level-b)
+        if level-b >= 0.5*threshold:
+            j = ka
+            while j < n:
+                if ay[j] >= level and median(ay[j:j+5]) >= level:
+                    break
+                j += 1
+            if j < n:
+                ka = j
+        walk_level = max(level, b+0.5*threshold)
+        while ka > 0 and ay[ka-1] >= walk_level:
             ka -= 1
     label = shape(ay[ka:], b, threshold)
     # A scan near the end of a gradual rise can initially look like a plateau.
     # Revisit refinement after exposing the longer post-change trajectory.
     if label == 'sustained_rise':
         b = median(ys[:nb])
-        level = b+max(0.04, 1.5*sigma)
-        ka = walk_back_rise(ay, ka, level, max(0.04, 1.5*sigma))
+        level = b+max(0.02, 0.8*sigma)
+        ka, pl2 = walk_back_rise(ay, ka, level, max(0.04, 1.5*sigma), b)
+        plateau = plateau or pl2
         label = shape(ay[ka:], b, threshold)
     if label == 'spike_recovery'  and retry:
         stop = ka
