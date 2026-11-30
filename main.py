@@ -89,8 +89,18 @@ def spike_scan(active, raw_times, ay, b, threshold):
         while i < n and ay[i] > b+threshold:
             i += 1
         e = i
-        if e-s < 3 or e >= n:
+        if e >= n:
             continue
+        if e-s < 3:
+            # Short smoothed runs still count as a spike when the peak
+            # towers over the noise: a lone glitch can never lift a
+            # window-3 median, so even one elevated smoothed point means
+            # at least two elevated raw readings within one window.
+            peak0 = max(ay[s:e])-b
+            two = e-s == 2 and active[e-1][0]-active[s][0] >= 1.5 and peak0 >= 0.25
+            one = e-s == 1 and peak0 >= 0.30
+            if not (two or one):
+                continue
         peak = max(ay[s:e])
         recovery = median(ay[e:e+10])
         if not (recovery-b < 0.12 and recovery-b < 0.45*(peak-b)):
